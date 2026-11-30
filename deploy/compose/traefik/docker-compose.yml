@@ -1,0 +1,64 @@
+name: yacc-traefik
+
+services:
+  # Restricts Traefik's Docker API access; never expose this service or mount
+  # the Docker socket directly into Traefik.
+  socket-proxy:
+    image: tecnativa/docker-socket-proxy:0.3.0
+    restart: unless-stopped
+    environment:
+      CONTAINERS: 1
+      EVENTS: 1
+      NETWORKS: 1
+      PING: 1
+      VERSION: 1
+      POST: 0
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - control
+
+  traefik:
+    image: traefik:v3.3.6
+    restart: unless-stopped
+    command:
+      - --entrypoints.web.address=:80
+      - --entrypoints.web.http.redirections.entrypoint.to=websecure
+      - --entrypoints.web.http.redirections.entrypoint.scheme=https
+      - --entrypoints.websecure.address=:443
+      - --providers.docker=true
+      - --providers.docker.endpoint=tcp://socket-proxy:2375
+      - --providers.docker.exposedbydefault=false
+      - --providers.docker.network=treafik-proxy
+      - --api.dashboard=true
+      - --api.insecure=true
+      - --providers.file.filename=/etc/traefik/dynamic/traefik-dynamic.yml
+      - --ping=true
+      - --log.level=INFO
+      - --accesslog=true
+    ports:
+      # Local test only. Change exposure only as part of an explicitly
+      # reviewed staging deployment plan.
+      - "127.0.0.1:80:80"
+      - "127.0.0.1:443:443"
+    volumes:
+      - ../traefik-dynamic.yml:/etc/traefik/dynamic/traefik-dynamic.yml:ro
+      - ../tls:/etc/traefik/certs:ro
+    depends_on:
+      - socket-proxy
+    networks:
+      - control
+      - proxy
+    healthcheck:
+      test: ["CMD", "traefik", "healthcheck", "--ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+
+networks:
+  control:
+    internal: true
+  proxy:
+    name: treafik-proxy
+    external: true

@@ -8,21 +8,42 @@
 
 ## 1. What is deployed
 
-`deploy/compose/docker-compose.yml` (project name `yacc-local`) runs three services:
+The app stack is `deploy/compose/docker-compose.yml`; the shared ingress is a separate Compose project at `deploy/compose/traefik/docker-compose.yml`. YACC joins the existing shared `treafik-proxy` network and opts into routing with Docker labels. If a shared Traefik is already running, do not start the bundled standalone gateway as it would contend for ports 80/443.
+
+The app Compose file runs the YACC backend and connects it to the shared `antpolis-database_database` Docker network. PostgreSQL is external to this Compose project: `antpolis-database-postgres-1:5432`, database `yacc_client` (created on the existing server; currently owned by `postgres`). The backend JDBC host/database are configurable through `YACC_DB_HOST` and `YACC_DB_NAME`; credentials still come from the SOPS env file.
 
 | Service | Image | Exposure |
 |---|---|---|
-| `postgres` | `postgres:15-alpine` | none (compose-internal network only) |
-| `backend` | built from `services/backend-java/Dockerfile` (Temurin 21 JRE, uid 1000) | none — reachable only via Traefik |
-| `traefik` | `traefik:v3.3.6` | `127.0.0.1:80` (→HTTPS redirect), `127.0.0.1:443` (HTTPS) |
+| `backend` | built from `services/backend-java/Dockerfile` (Temurin 21 JRE, uid 1000) | no host ports; joined to `treafik-proxy` and shared database network |
+| `traefik` | `traefik:v3.3.6` (separate Compose project) | `127.0.0.1:80/443` |
 
-Routing surface through Traefik: `/api`, `/health/*`, `/oauth2`, `/.well-known`, `/ws` (WebSocket upgrade pass-through — Traefik v3 forwards `Upgrade`/`Connection` headers natively). The local origin is **`https://localhost`** and `YACC_AUTH_AS_ISSUER`, `YACC_AUTH_EMAIL_BASE_URL`, `YACC_REALTIME_WS_ALLOWED_ORIGINS` are set to it (`deploy/compose/backend.env`).
+Traefik watches explicitly enabled Docker labels through a restricted socket proxy; it does not mount `docker.sock` directly. App routing includes `/api`, `/health/*`, `/oauth2`, `/.well-known`, `/ws`. WebSocket upgrade is passed through. Default local origin: `https://localhost`; for public staging, set `YACC_HOST`, `YACC_ORIGIN`, and `YACC_TLS_CERTRESOLVER=le` so the router requests a Let's Encrypt certificate.
+
+To route another app, attach it to the external network and set labels (use a unique router and service name):
+
+```yaml
+services:
+  my-app:
+    networks: [default, proxy]
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=treafik-proxy
+      - traefik.http.routers.my-app.rule=Host(`app.example.test`)
+      - traefik.http.routers.my-app.entrypoints=websecure
+      - traefik.http.routers.my-app.tls=true
+      - traefik.http.services.my-app.loadbalancer.server.port=8080
+networks:
+  proxy:
+    name: treafik-proxy
+    external: true
+```
 
 Runtime envelope (ADR-029 in container terms, verified — not assumed): non-root `user: "1000:1000"`, `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges`, writable paths are tmpfs only (`/tmp`, `/app/heap-dumps`, `/app/logs`), `deploy.resources.limits.memory: 2g` (hard cgroup RAM cap), `reservations.memory: 1g` (**advisory in plain Compose — no scheduler admission; NOT a Kubernetes request equivalent**), `limits.cpus: "1.0"` (CFS quota).
 
 ## 2. Prerequisites
 
 - Docker + compose plugin, `curl`, `openssl`, `python3`, `sops` (with **age**).
+- The existing `antpolis-database-postgres-1` container must be running and attached to `antpolis-database_database`; `yacc_client` is created there by this change.
 - The **private age identity** for the committed SOPS artifact is held by the operator/founder — never by the repo, a PR, a log, or an agent handover.
 
 ## 3. One-time setup
@@ -56,16 +77,13 @@ stat -c '%a' deploy/compose/secrets/local.env    # MUST print 600 — verify bef
 #    decrypted file or its values. Never `source` or `eval` the decrypted
 #    file — the verification script parses it as strict KEY=value data
 #    (allowlist only), and Compose consumes it via `--env-file` (data, not
-#    code). ./deploy/compose/verify-local-stack.sh applies the same flow
-#    automatically (mode-0600 mktemp + atomic rename) when it decrypts, and
-#    it REJECTS a symlink or non-regular local.env, and one not owned by the
-#    invoking user, before any chmod/read/write.
+#    code). The end-to-end verifier refuses to run against this persistent
+#    shared database because its account/password test is mutating.
 ```
 
 # 3.2 Local TLS certificate (self-signed; NO ACME/Let's Encrypt — a host with
-#     no public DNS cannot complete the challenge). The verification script
-#     generates it if absent (and rejects symlinks at the cert paths before
-#     writing); to generate manually, first make sure the paths are not
+#     no public DNS cannot complete the challenge). To generate manually,
+#     first make sure the paths are not
 #     symlinks — `openssl -keyout/-out` follows symlinks and would truncate
 #     an unexpected target:
 ls -l deploy/compose/tls/localhost.key deploy/compose/tls/localhost.crt 2>/dev/null   # must not show '->'
@@ -80,12 +98,24 @@ openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 825 \
 ## 4. Start / stop / logs / health
 
 ```bash
+# Shared ingress network (do not remove while any app/gateway uses it).
+# Confirm the shared proxy network exists. The common Traefik project owns it.
+docker network inspect treafik-proxy >/dev/null
+
 # NOTE: every compose invocation needs --env-file — the compose file
 # interpolates required secrets, so even read-only commands (`ps`, `logs`)
 # fail without it. Start (builds the backend image from the repo Dockerfile
 # — local iteration path):
 docker compose -f deploy/compose/docker-compose.yml \
   --env-file deploy/compose/secrets/local.env up -d --build
+
+# Optional local routing test for the desired staging hostname. The gateway
+# remains bound to loopback; --resolve avoids changing public DNS.
+YACC_HOST=staging.riotingnerds.com YACC_ORIGIN=https://staging.riotingnerds.com \
+  docker compose -f deploy/compose/docker-compose.yml \
+  --env-file deploy/compose/secrets/local.env up -d --build
+curl -k --resolve staging.riotingnerds.com:443:127.0.0.1 \
+  https://staging.riotingnerds.com/health/ready
 
 # State / logs (same --env-file rule)
 docker compose -f deploy/compose/docker-compose.yml \
@@ -97,26 +127,25 @@ docker compose -f deploy/compose/docker-compose.yml \
 curl -k https://localhost/health/live
 curl -k https://localhost/health/ready   # application readiness — NOT a database/dependency proof
 
-# Stop / reset (same --env-file rule)
-docker compose -f deploy/compose/docker-compose.yml --env-file deploy/compose/secrets/local.env down      # keep DB volume
-docker compose -f deploy/compose/docker-compose.yml --env-file deploy/compose/secrets/local.env down -v   # full reset (drops data)
+# Stop the YACC app containers (shared Postgres and gateway are not stopped).
+docker compose -f deploy/compose/docker-compose.yml --env-file deploy/compose/secrets/local.env down
 
-# One-run verification of all issue ACs (isolated per-run Compose project +
-# fresh volume for deterministic evidence — the operator's `yacc-local`
-# stack, its data, and other Docker resources are NOT touched; see script
-# header and §5 cleanup semantics):
-./deploy/compose/verify-local-stack.sh
+# Do not run verify-local-stack.sh against this persistent shared database:
+# its forced-password-change test mutates the bootstrap account and its data
+# is no longer an isolated disposable volume. Use the health/API checks above.
+```
+
+Stop only the YACC app after testing. Leave shared PostgreSQL, Traefik, and their networks running for other applications:
+
+```bash
+docker compose -f deploy/compose/docker-compose.yml --env-file deploy/compose/secrets/local.env down
 ```
 
 **Ports in use?** 127.0.0.1:80/443 must be free. If taken, stop the conflicting listener — including a stack previously left running with `--keep` (find it with `docker compose ls` / `docker ps`; the verifier prints its unique project name at exit) — or add a `deploy/compose/docker-compose.override.yml` remapping the published ports — then update the origin values in `deploy/compose/backend.env` (issuer/origins must match the origin actually served).
 
 ## 5. Verification
 
-`./deploy/compose/verify-local-stack.sh` proves the issue ACs in one run: SOPS artifact contract (encrypted to exactly the two founder recipients, no private key used), `docker compose config` + env-name contract gate (14 required `YACC_*`/`RECOVERY_*`/`DATABASE_URL` names present, legacy names absent — TM-003 non-regression), stack boot (Flyway + `Started YaccApplication`), HTTPS health through Traefik, authenticated sign-in → forced credential change → `GET /api/conversations` 200, `/ws` upgrade 101 valid / 401 invalid, uid-1000 + read-only FS + memory/CPU limits via `docker inspect`, loopback-only binding audit, and repository secrets-discipline scan.
-
-**Secret handling in the verifier (binding):** it never `source`s or `eval`s the decrypted env — a strict allowlist `KEY=value` data parser reads it (values never printed, shell syntax in values inert). The env path contract: `deploy/compose/secrets/local.env` is accepted only as a **regular file owned by the invoking user**; a symlink or any non-regular path is **rejected before any chmod/stat/read/write** (a symlink is never followed), and an existing regular file is forced to 0600 only after those checks. When the script decrypts, the plaintext is written to a mode-0600 `mktemp` file in the secrets directory under `umask 077` (created `O_EXCL`, mode verified **before** writing) and atomically renamed into place — rename replaces the final path without following it.
-
-**Cleanup semantics (binding):** the whole verification run executes under an **isolated unique Compose project** (`yacc-local-verify-<run-id>`, via `-p` on every compose call — not the shared `yacc-local` project name), so its cleanup can never `down` an operator's existing stack, its data volume, any other project, or any other volume. Failures **before** `docker compose up` is attempted run no Compose teardown at all. Teardown is **armed immediately before `up`**: from that point, any failure or interruption — including `up` failing after a partial create, or Ctrl-C/SIGTERM during startup — removes this run's containers, network, and its own `<project>_postgres_data` volume via a project-scoped `docker compose down -v --remove-orphans` (no prune, no kill patterns). `--keep` **disarms the teardown only when verification fully succeeded** — a failed or interrupted run always tears the stack down, kept or not; only a fully verified stack is left running (under its unique project name, with inspect/teardown commands printed at exit). The original exit status and signal-derived exit codes are always preserved.
+The previous end-to-end verifier is intentionally disabled for this configuration: it changes the bootstrap password and assumes a disposable database, while `yacc_client` is persistent. For the manual staging-host routing check above, verify `/health/ready`, an authenticated API request, and `/ws` using the existing operator account. A safe automated full verifier needs its own disposable database and credentials.
 
 ## 6. What health/restart/recovery actually give (read this before trusting the stack)
 

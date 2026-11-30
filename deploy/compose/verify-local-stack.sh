@@ -74,6 +74,13 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 cd "$REPO_ROOT"
 
+# This end-to-end verifier changes the bootstrap password and assumes its
+# database is disposable. The Compose target now uses persistent shared
+# PostgreSQL; fail before decrypting secrets or starting services rather than
+# mutate the operator's YACC database/account.
+echo "REFUSED: this verifier is for an isolated disposable PostgreSQL volume; current Compose uses shared persistent yacc_client. Follow the runbook's manual checks instead." >&2
+exit 2
+
 # Every Compose invocation MUST carry --env-file: the compose file
 # interpolates required secrets (${POSTGRES_USER:?...}), so even read-only
 # commands (`ps`, `logs`, `config`) fail without it (verified: compose v5
