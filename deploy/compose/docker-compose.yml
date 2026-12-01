@@ -1,11 +1,7 @@
 # =============================================================================
-# YACC local Docker Compose deployment target (ADR-032; MIG-107 #473).
-#
-# Local/dev FIRST baseline: PostgreSQL + Java backend + Traefik (TLS + /ws).
-# NOT a public target: Traefik binds 127.0.0.1 only; PostgreSQL and the
-# backend publish NO host ports (compose-internal network only). Staging/
-# production profiles, topology, and public exposure are deferred (ADR-032
-# open inputs; the exposure step is separately founder-gated).
+# YACC application stack. Traefik is managed separately by
+# traefik/docker-compose.yml; app services opt in through labels and the
+# shared external `treafik-proxy` network (existing shared gateway network).
 #
 # Secrets: no secret value lives in this file. Interpolation requires the
 # DECRYPTED SOPS env file (see deploy/compose/secrets/ and
@@ -15,8 +11,9 @@
 #     --env-file deploy/compose/secrets/local.env \
 #     up -d --build
 #
-# The same decrypted file is the backend service's env_file — one decryption,
-# one wiring. Compose fails closed ("POSTGRES_* required") when it is absent.
+# The decrypted file supplies database credentials to the backend; its JDBC
+# URL is set here to the shared antpolis PostgreSQL container and yacc_client.
+# The database itself is not managed by this Compose project.
 #
 # Health semantics (honest, ADR-032 accepted losses): `healthcheck` provides
 # health VISIBILITY only — Docker does not restart a still-running unhealthy
@@ -25,25 +22,9 @@
 # Recovery for an unhealthy-but-running container is manual intervention.
 # =============================================================================
 
-name: yacc-local
+name: yacc-app
 
 services:
-  postgres:
-    image: postgres:15-alpine
-    restart: unless-stopped
-    # No host ports: reachable only on the compose-internal network.
-    environment:
-      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER required — decrypt deploy/compose/secrets/local.sops.env first}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD required — decrypt deploy/compose/secrets/local.sops.env first}
-      POSTGRES_DB: yacc_inbox
-    volumes:
-      - postgres_data:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
-      interval: 10s
-      timeout: 5s
-      retries: 6
-
   backend:
     # Build path kept for local iteration (MIG-107): the image is built from
     # the repo Dockerfile — Temurin 21 JRE, non-root uid 1000 (ADR-029).
@@ -52,9 +33,6 @@ services:
       context: ../../services/backend-java
     image: yacc-backend:compose-local
     restart: unless-stopped
-    depends_on:
-      postgres:
-        condition: service_healthy
     # ADR-029 envelope in container terms: non-root, read-only root FS, all
     # capabilities dropped; writable paths are tmpfs only (tmpdir, heap
     # dumps, logs — matching the Dockerfile's baked-in defaults).
@@ -81,13 +59,17 @@ services:
         reservations:
           memory: 1g
     # One decryption, one wiring: the operator-decrypted SOPS env file feeds
-    # BOTH compose interpolation (postgres credentials above, via --env-file)
-    # and the backend container environment (env_file). backend.env carries
+    # the backend container environment (env_file). backend.env carries
     # only non-secret configuration; secrets/local.env is git-ignored.
     env_file:
       - ./backend.env
       - path: ./secrets/local.env
         required: true
+    environment:
+      DATABASE_URL: jdbc:postgresql://${YACC_DB_HOST:-antpolis-database-postgres-1}:5432/${YACC_DB_NAME:-yacc_client}
+      YACC_AUTH_AS_ISSUER: ${YACC_ORIGIN:-https://localhost}
+      YACC_AUTH_EMAIL_BASE_URL: ${YACC_ORIGIN:-https://localhost}
+      YACC_REALTIME_WS_ALLOWED_ORIGINS: ${YACC_ORIGIN:-https://localhost}
     # Health VISIBILITY only (see header): marks unhealthy; nothing restarts
     # or unroutes an unhealthy container. curl is present in the Temurin
     # Noble runtime image. /health/ready is application readiness, not a
@@ -99,40 +81,23 @@ services:
       retries: 12
       start_period: 90s
     # No `ports:` — the backend is reachable only through Traefik.
+    networks:
+      - default
+      - proxy
+      - database
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=treafik-proxy
+      - traefik.http.routers.yacc.rule=Host(`staging.riotingnerds.com`) && (PathPrefix(`/api`) || PathPrefix(`/health`) || PathPrefix(`/oauth2`) || PathPrefix(`/.well-known`) || PathPrefix(`/ws`))
+      - traefik.http.routers.yacc.entrypoints=websecure
+      - traefik.http.routers.yacc.tls=true
+      - traefik.http.services.yacc.loadbalancer.server.port=8080
+      - traefik.http.routers.yacc.tls.certresolver=le
 
-  traefik:
-    image: traefik:v3.3.6
-    restart: unless-stopped
-    depends_on:
-      - backend
-    command:
-      - --entrypoints.web.address=:80
-      - --entrypoints.web.http.redirections.entrypoint.to=websecure
-      - --entrypoints.web.http.redirections.entrypoint.scheme=https
-      - --entrypoints.websecure.address=:443
-      - --providers.file.filename=/etc/traefik/dynamic/traefik-dynamic.yml
-      # LOCAL TLS: operator-provided self-signed certificate for the local
-      # origin (no ACME/Let's Encrypt — a host with no public DNS cannot
-      # complete the challenge). Certificates live at deploy/compose/tls/
-      # (git-ignored); see the runbook for generation + location.
-      - --ping=true
-      - --log.level=INFO
-      - --accesslog=true
-    # Loopback-only binding: no public listener (MIG-107 binding constraint).
-    ports:
-      - "127.0.0.1:80:80"
-      - "127.0.0.1:443:443"
-    volumes:
-      - ./traefik-dynamic.yml:/etc/traefik/dynamic/traefik-dynamic.yml:ro
-      - ./tls:/etc/traefik/certs:ro
-    # No docker.sock mount: routers are static (file provider), so Traefik
-    # has no Docker control surface.
-    healthcheck:
-      test: ["CMD", "traefik", "healthcheck", "--ping"]
-      interval: 10s
-      timeout: 5s
-      retries: 6
-      start_period: 10s
-
-volumes:
-  postgres_data:
+networks:
+  database:
+    name: antpolis-database_database
+    external: true
+  proxy:
+    name: treafik-proxy
+    external: true
