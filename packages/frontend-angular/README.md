@@ -16,6 +16,12 @@ npm run test:unit:coverage --workspace @yacc/frontend-angular   # PB-3 gate run 
 npm run test:e2e --workspace @yacc/frontend-angular             # parity harness (see PARITY.md §3)
 ```
 
+Container image (SHIP-003; build from repo root):
+
+```bash
+docker build -f packages/frontend-angular/Dockerfile -t yacc-frontend-angular .
+```
+
 Testing foundation + parity bar: `PARITY.md` (PB-1/2/3, disposition-register discipline,
 parity-critical unit run set, runner decision). React-baseline evidence:
 `parity/baseline/`.
