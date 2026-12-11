@@ -10,9 +10,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.ScheduledExecutorService;
+
+import jakarta.annotation.PreDestroy;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Service;
 import org.springframework.web.client.ResourceAccessException;
@@ -39,7 +43,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
  *   <li><b>inbound</b> — the connector-owned injectable intake seam: a Bot
  *       API update payload normalizes (baseline {@code processUpdate}
  *       parity) and hands to the typed {@link TelegramUpdateReceiver}.
- *       Deliberately <b>no HTTP webhook route</b> — the frozen
+ *       While connected, a {@code getUpdates} long-poll loop (SHIP-002)
+ *       feeds that seam — deliberately <b>no HTTP webhook route</b>. The frozen
  *       {@code openapi.yaml} has no Telegram path and GOV-038 locks the
  *       surface. The WS bridge ops/rooms are MIG-062 scope.</li>
  *   <li><b>errors</b> — every adapter failure flows through the single
@@ -74,12 +79,29 @@ public class TelegramConnector implements PlatformConnector {
 
     private volatile ConnectorStatus status = ConnectorStatus.DISCONNECTED;
     private volatile String botToken;
+    private volatile long lastUpdateId;
     private volatile LocalDateTime lastMessageAt;
 
+    private TelegramGetUpdatesPoller updatesPoller;
+
+    @Autowired
     public TelegramConnector(RestClient.Builder restClientBuilder,
             TelegramConnectorProperties properties, TelegramCredentialsResolver credentials,
             ConnectorErrorHook errorHook, TelegramUpdateReceiver receiver,
             ConnectorStatusListener statusListener, ObjectMapper mapper) {
+        this(restClientBuilder, properties, credentials, errorHook, receiver, statusListener,
+                mapper, null);
+    }
+
+    /**
+     * Package-private test seam: supply a scheduler so polling cycles run on
+     * the test thread pool deterministically.
+     */
+    TelegramConnector(RestClient.Builder restClientBuilder,
+            TelegramConnectorProperties properties, TelegramCredentialsResolver credentials,
+            ConnectorErrorHook errorHook, TelegramUpdateReceiver receiver,
+            ConnectorStatusListener statusListener, ObjectMapper mapper,
+            ScheduledExecutorService pollScheduler) {
         this.restClient = restClientBuilder.build();
         this.properties = properties;
         this.credentials = credentials;
@@ -87,6 +109,7 @@ public class TelegramConnector implements PlatformConnector {
         this.receiver = receiver;
         this.statusListener = statusListener;
         this.mapper = mapper;
+        this.updatesPoller = createUpdatesPoller(pollScheduler);
     }
 
     /**
@@ -109,6 +132,7 @@ public class TelegramConnector implements PlatformConnector {
         // token usable or the connector reporting CONNECTED.
         botToken = null;
         status = ConnectorStatus.DISCONNECTED;
+        stopUpdatesPolling();
         Optional<TelegramCredentials> resolved = credentials.resolve();
         if (resolved.isEmpty()) {
             throw failure("connect", ConnectorErrorCode.INVALID_CREDENTIALS,
@@ -135,11 +159,13 @@ public class TelegramConnector implements PlatformConnector {
         statusListener.onStatusChange(PLATFORM, ConnectorStatus.CONNECTED);
         log.info("Connected to Telegram{} (getMe ok)",
                 resolvedCredentials.botName() == null ? "" : " as " + resolvedCredentials.botName());
+        startUpdatesPolling();
     }
 
     /** Disconnects (status reset; the in-memory token is discarded). */
     public void disconnect() {
         log.info("Disconnecting from Telegram");
+        stopUpdatesPolling();
         status = ConnectorStatus.DISCONNECTED;
         botToken = null;
         statusListener.onStatusChange(PLATFORM, ConnectorStatus.DISCONNECTED);
@@ -235,6 +261,73 @@ public class TelegramConnector implements PlatformConnector {
     /** GPA-003 adapter metadata parity (baseline capabilities list). */
     public List<String> capabilities() {
         return CAPABILITIES;
+    }
+
+    /** Runtime teardown: stops the getUpdates loop (Spring context shutdown). */
+    @PreDestroy
+    public void shutdown() {
+        disconnect();
+        TelegramGetUpdatesPoller poller = updatesPoller;
+        if (poller != null) {
+            poller.shutdown();
+        }
+    }
+
+    // --- getUpdates poller (SHIP-002) ---
+
+    private TelegramGetUpdatesPoller createUpdatesPoller(ScheduledExecutorService pollScheduler) {
+        return new TelegramGetUpdatesPoller(
+                properties,
+                () -> status == ConnectorStatus.CONNECTED && botToken != null,
+                () -> lastUpdateId,
+                id -> lastUpdateId = id,
+                this::pollGetUpdates,
+                this::acceptUpdate,
+                this::handlePollError,
+                pollScheduler);
+    }
+
+    private void startUpdatesPolling() {
+        if (properties.pollingEnabled()) {
+            updatesPoller.start();
+        }
+    }
+
+    private void stopUpdatesPolling() {
+        updatesPoller.stop();
+    }
+
+    private TelegramGetUpdatesPoller.PollBatch pollGetUpdates(long offset, int timeoutSeconds) {
+        String token = botToken;
+        if (token == null) {
+            return new TelegramGetUpdatesPoller.PollBatch(false, null,
+                    ConnectorErrorCode.NETWORK_ERROR, "Telegram not connected");
+        }
+        TelegramApiEnvelope response = callBotApi(token, "getUpdates", Map.of(
+                "offset", offset,
+                "timeout", timeoutSeconds,
+                "allowed_updates", List.of("message")));
+        if (!response.ok()) {
+            return new TelegramGetUpdatesPoller.PollBatch(false, null, response.failureCode(),
+                    responseDescription(response, "Telegram getUpdates failed"));
+        }
+        return new TelegramGetUpdatesPoller.PollBatch(true, response.result(), null, null);
+    }
+
+    private boolean handlePollError(ConnectorErrorCode code, String message,
+            int consecutiveAttempt) {
+        surface("getUpdates", code, message);
+        if (code == ConnectorErrorCode.INVALID_CREDENTIALS) {
+            status = ConnectorStatus.ERROR;
+            botToken = null;
+            statusListener.onStatusChange(PLATFORM, ConnectorStatus.ERROR);
+            log.warn("Telegram getUpdates stopped after credential rejection (attempt {})",
+                    consecutiveAttempt);
+            return false;
+        }
+        log.warn("Telegram getUpdates error (attempt {}, code={}): {}", consecutiveAttempt, code,
+                message);
+        return true;
     }
 
     // --- single typed error path (AC-MIG-060-2) ---

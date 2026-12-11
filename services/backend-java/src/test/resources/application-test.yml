@@ -31,6 +31,12 @@ spring:
 yacc:
   name: yacc-backend
   environment: test
+  connector:
+    telegram:
+      # SHIP-002: integration tests mock Bot API per-case; disable the
+      # background getUpdates loop so MockRestServiceServer expectations
+      # stay deterministic (production/compose default is enabled).
+      polling-enabled: false
   queue:
     retry:
       # MIG-063: no background retried-marker polls in tests — the scheduler

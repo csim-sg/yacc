@@ -77,7 +77,7 @@ class TelegramConnectorTest {
         credentials = mock(TelegramCredentialsResolver.class);
         errorHook = mock(ConnectorErrorHook.class);
         statusListener = mock(ConnectorStatusListener.class);
-        connector = new TelegramConnector(builder, new TelegramConnectorProperties(null),
+        connector = new TelegramConnector(builder, TelegramConnectorProperties.testDefaults(),
                 credentials, errorHook, inbound::add, statusListener, new ObjectMapper());
     }
 
