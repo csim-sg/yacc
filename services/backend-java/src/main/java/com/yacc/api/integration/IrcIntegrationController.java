@@ -68,17 +68,17 @@ public class IrcIntegrationController {
     @PostMapping("/connect")
     @PreAuthorize("hasRole('SUPER_ADMIN')")
     public IrcStatusEnvelope connect(@AuthenticationPrincipal AuthUser principal) {
-        var config = irc.prepareConnect();
-        if (config.isEmpty()) {
+        var connected = irc.connect();
+        if (connected.isEmpty()) {
             audit.persist(new AuditRecord("integration.irc.connect_requested", "integration",
                     "irc", principal.getId(), metadata("source", "none"), null));
             throw new IntegrationApiException(IntegrationErrorResponse.IRC_NOT_CONFIGURED, 409,
                     "IRC is not configured. Save configuration first.");
         }
-        IrcConnectionStatus status = irc.status();
+        IrcConnectionStatus status = connected.get();
         audit.persist(new AuditRecord("integration.irc.connect_requested", "integration",
                 "irc", principal.getId(),
-                metadata("source", config.get().source()), null));
+                metadata("source", "db"), null));
         return new IrcStatusEnvelope(status);
     }
 

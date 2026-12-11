@@ -90,7 +90,8 @@ class IrcApiIntegrationTest extends AbstractApiIntegrationTest {
         mockMvc.perform(post("/api/integrations/irc/connect").header("Authorization", superAuth))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.status").value("retrying"))
-                .andExpect(jsonPath("$.data.attemptCount").value(0));
+                // Real connector connect: first failure schedules retry attempt 1.
+                .andExpect(jsonPath("$.data.attemptCount").value(1));
 
         // User role denied status (admin+).
         // (seeded only admin/super here; 401/403 path covered by RBAC tests above)

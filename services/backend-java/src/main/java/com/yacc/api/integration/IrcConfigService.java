@@ -10,11 +10,16 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.context.annotation.Lazy;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.yacc.api.connector.ConnectorException;
+import com.yacc.api.connector.IrcConnector;
 import com.yacc.common.controller.IntegrationApiException;
 import com.yacc.common.model.IntegrationErrorResponse;
 import com.yacc.api.integration.IrcConfigResponse;
@@ -37,19 +42,24 @@ import com.yacc.repository.IntegrationConfigRepository;
 @Service
 public class IrcConfigService {
 
+    private static final Logger log = LoggerFactory.getLogger(IrcConfigService.class);
+
     /** Hard test timeout (frozen ledger parity: 10s). */
     private static final Duration TEST_TIMEOUT = Duration.ofSeconds(10);
 
     private final IntegrationConfigRepository configs;
     private final EncryptionService encryption;
     private final IrcConnectionState connectionState;
+    private final IrcConnector ircConnector;
     private final ObjectMapper mapper;
 
     public IrcConfigService(IntegrationConfigRepository configs, EncryptionService encryption,
-            IrcConnectionState connectionState, ObjectMapper mapper) {
+            IrcConnectionState connectionState, @Lazy IrcConnector ircConnector,
+            ObjectMapper mapper) {
         this.configs = configs;
         this.encryption = encryption;
         this.connectionState = connectionState;
+        this.ircConnector = ircConnector;
         this.mapper = mapper;
     }
 
@@ -92,12 +102,24 @@ public class IrcConfigService {
                 fromJson(config.getChannels()), "db"));
     }
 
-    /** Manual connect: resolve config, reset state to retrying/attempt 0. */
+    /**
+     * Manual connect: requires stored config, resets state, and invokes
+     * {@link IrcConnector#connect()} (baseline production connect parity).
+     */
     @Transactional
-    public Optional<StoredConfig> prepareConnect() {
+    public Optional<IrcConnectionStatus> connect() {
         Optional<StoredConfig> config = storedConfig();
-        config.ifPresent(stored -> connectionState.setManualRetrying());
-        return config;
+        if (config.isEmpty()) {
+            return Optional.empty();
+        }
+        connectionState.setManualRetrying();
+        try {
+            ircConnector.connect();
+        } catch (ConnectorException failure) {
+            log.warn("IRC connect request failed (connector will retry): {}",
+                    failure.getError().message());
+        }
+        return Optional.of(connectionState.snapshot());
     }
 
     /**
