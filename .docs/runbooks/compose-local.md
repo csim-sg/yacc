@@ -1,6 +1,6 @@
 # Local Compose Stack Runbook — `compose-local.md`
 
-**Status**: Documented procedure (MIG-107 #473). **Target: LOCAL ONLY.**
+**Status**: Documented procedure (MIG-107 #473; SPEC-004 SHIP-004 frontend in stack). **Target: LOCAL ONLY.**
 **Decision**: ADR-032 (Docker Compose target; Traefik ingress; SOPS secrets; manual deployment).
 **Scope guard**: this runbook covers the local/dev target only. Staging/production profiles, host topology, public exposure (DNS, ACME, Cloudflare) are **deferred and separately founder-gated** — do not infer them from this document. The K3s/Helm runbooks (`helm-rollback`, `cutover-rehearsal`, `backup-restore`, `staging-api-evidence`) are untouched and transitional until MIG-080 (#364).
 
@@ -103,6 +103,17 @@ openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 825 \
 # Confirm the shared proxy network exists. The common Traefik project owns it.
 docker network inspect treafik-proxy >/dev/null
 
+# Traefik gateway (separate Compose project — start before the app stack if not
+# already running on loopback 80/443):
+docker compose -f deploy/compose/traefik/docker-compose.yml up -d
+# Docker API negotiation: bundled traefik:v3.3.6 has failed on hosts whose
+# daemon requires API ≥1.40 ("client version 1.24 is too old"). SHIP-005 smoke
+# used Traefik ≥3.7.x as a session workaround. If the provider fails to start,
+# pin a newer Traefik image in deploy/compose/traefik/docker-compose.yml or
+# use the shared ingress already bound to 127.0.0.1:80/443 before bringing up
+# yacc-app. Traefik still reaches Docker only via tecnativa/docker-socket-proxy
+# (never mount docker.sock directly into Traefik).
+
 # NOTE: every compose invocation needs --env-file — the compose file
 # interpolates required secrets, so even read-only commands (`ps`, `logs`)
 # fail without it. Start (builds backend + frontend images — local iteration path):
@@ -150,6 +161,17 @@ docker compose -f deploy/compose/docker-compose.yml --env-file deploy/compose/se
 
 The previous end-to-end verifier is intentionally disabled for this configuration: it changes the bootstrap password and assumes a disposable database, while `yacc_client` is persistent. For the manual staging-host routing check above, verify `/health/ready`, an authenticated API request, and `/ws` using the existing operator account. A safe automated full verifier needs its own disposable database and credentials.
 
+### 5.1 Bootstrap / recovery after credential loss
+
+On a **persistent** `yacc_client` database, a prior smoke or manual test may leave the bootstrap Super Admin in `mustChangePassword` or an unknown credential state. Do **not** run `verify-local-stack.sh` here (it mutates the bootstrap account). Operator options:
+
+- Sign in with the last known bootstrap credential and complete `change-password` through Traefik (`/api/auth/*`), or
+- One-time reprovision: set `RECOVERY_MODE=once` in the SOPS artifact (re-encrypt), decrypt to `local.env`, recreate the backend container, complete recovery per ADR-025, then clear `RECOVERY_MODE` and rotate secrets as usual.
+
+### 5.2 Channel credentials (Telegram + IRC live traffic)
+
+SPEC-004 live round-trips require rows in `integration_connection_profiles` (encrypted Telegram bot token and IRC profile credentials), normally created through the admin integration UI/API after login. Missing profiles leave connectors in `not_configured` at boot (healthy `/health/ready` is still expected). Host smoke evidence and gaps: [csim-sg/yacc#531](https://github.com/csim-sg/yacc/issues/531).
+
 ## 6. What health/restart/recovery actually give (read this before trusting the stack)
 
 - `healthcheck` provides **visibility only**: `docker compose ps` and `docker inspect` show `healthy`/`unhealthy`. **Docker does not restart a still-running unhealthy container.**
@@ -164,3 +186,30 @@ The previous end-to-end verifier is intentionally disabled for this configuratio
 - **Never `source` or `eval` the decrypted file** — treat it as data only (strict `KEY=value` parsing / Compose `--env-file`). A crafted or compromised value must never be able to execute shell code.
 - Private age identities never enter the repository, a PR, a log, or chat.
 - No plaintext secret defaults exist anywhere in the stack: the compose file requires `POSTGRES_USER`/`POSTGRES_PASSWORD` via interpolation from the decrypted file (fails closed if absent) and the backend gets secret values only through the decrypted `env_file`.
+
+### 7.1 Compose `$` interpolation (POSTGRES_PASSWORD)
+
+Docker Compose **re-expands `$` inside `env_file` values** when wiring the container environment. A database password that contains `$` (common in generated secrets) is **truncated** at the first `$`, which surfaces as JDBC `password authentication failed` and a restart loop even when `local.env` decrypts correctly.
+
+**Operator pattern (git-ignored; never commit):**
+
+1. After §3.1 decrypt, copy the file to `deploy/compose/secrets/local.compose.env` (same keys, mode `0600`).
+2. In `local.compose.env` only, escape each literal `$` in `POSTGRES_PASSWORD` (and any other value containing `$`) as `$$` — Compose reduces `$$` → `$` in the container.
+3. Recreate the backend using a override that points `env_file` at `local.compose.env` instead of `local.env`.
+
+Example override (`deploy/compose/docker-compose.host-smoke.override.yml`, operator-local, optional commit of the skeleton only):
+
+```yaml
+# Git-ignore or keep untracked if it references operator paths. Use with:
+#   docker compose -f deploy/compose/docker-compose.yml \
+#     -f deploy/compose/docker-compose.host-smoke.override.yml \
+#     --env-file deploy/compose/secrets/local.env up -d backend
+services:
+  backend:
+    env_file:
+      - ./backend.env
+      - path: ./secrets/local.compose.env
+        required: true
+```
+
+Keep `--env-file deploy/compose/secrets/local.env` on the **CLI** for Compose interpolation of non-secret `${YACC_*}` variables; the override replaces only the backend container secret wiring. Verify inside the running container without printing the secret: `docker exec <backend> sh -c 'test ${#POSTGRES_PASSWORD} -gt 0 && echo ok'` (expect `ok`; length should match the real password, not half-length).
