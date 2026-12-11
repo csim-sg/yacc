@@ -12,8 +12,9 @@
  *   No Socket.io client library, no STOMP/SockJS, no SSE/`EventSource`/
  *   long-poll fallback (founder-fixed; ADR-026).
  * - Endpoint: the Java service upgrade path `/ws`
- *   (`RealtimeProperties.WebSocket.DEFAULT_PATH`). The base URL source is
- *   `environment.wsUrl` (build-time file replacement; no runtime env).
+ *   (`RealtimeProperties.WebSocket.DEFAULT_PATH`). Base URL:
+ *   `environment.wsUrl` when non-empty; otherwise same-origin
+ *   `window.location` (`resolveWebSocketBaseUrl`, SHIP-003 production).
  * - Handshake auth: the bearer access token rides the upgrade request's
  *   `token` query parameter (the raw-WS equivalent of the Socket.io
  *   `handshake.auth.token`; browsers cannot set headers on an upgrade —

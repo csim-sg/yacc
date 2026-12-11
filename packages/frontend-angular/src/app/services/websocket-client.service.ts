@@ -8,6 +8,7 @@ import {
   WS_MAX_RECONNECT_ATTEMPTS,
   WS_RECONNECT_DELAYS_MS,
 } from '../contracts/ws/connection';
+import { resolveWebSocketBaseUrl } from '../lib/ws-base-url';
 import {
   ConversationReopenedPayloadSchema,
   ConversationSubscriptionAckPayloadSchema,
@@ -412,7 +413,7 @@ export class WebSocketClientService {
 
   /** Build the upgrade URL: frozen endpoint + `token` query parameter. */
   private buildUrl(authToken: string): string {
-    const base = environment.wsUrl;
+    const base = resolveWebSocketBaseUrl(environment.wsUrl);
     const separator = base.includes('?') ? '&' : '?';
     return `${base}${separator}token=${encodeURIComponent(authToken)}`;
   }
