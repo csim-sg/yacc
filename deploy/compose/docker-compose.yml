@@ -9,7 +9,7 @@
 #
 #   docker compose -f deploy/compose/docker-compose.yml \
 #     --env-file deploy/compose/secrets/local.env \
-#     up -d --build
+#     up -d --build    # builds backend + Angular frontend
 #
 # The decrypted file supplies database credentials to the backend; its JDBC
 # URL is set here to the shared antpolis PostgreSQL container and yacc_client.
@@ -88,11 +88,33 @@ services:
     labels:
       - traefik.enable=true
       - traefik.docker.network=treafik-proxy
-      - traefik.http.routers.yacc.rule=Host(`staging.riotingnerds.com`) && (PathPrefix(`/api`) || PathPrefix(`/health`) || PathPrefix(`/oauth2`) || PathPrefix(`/.well-known`) || PathPrefix(`/ws`))
+      # API surface must win over the UI catch-all router (priority).
+      - traefik.http.routers.yacc.rule=Host(`${YACC_HOST:-localhost}`) && (PathPrefix(`/api`) || PathPrefix(`/health`) || PathPrefix(`/oauth2`) || PathPrefix(`/.well-known`) || PathPrefix(`/ws`))
       - traefik.http.routers.yacc.entrypoints=websecure
       - traefik.http.routers.yacc.tls=true
+      - traefik.http.routers.yacc.priority=100
       - traefik.http.services.yacc.loadbalancer.server.port=8080
       - traefik.http.routers.yacc.tls.certresolver=le
+
+  frontend:
+    # SHIP-004 / SHIP-003: Angular static site (nginx on 8080, repo-root build).
+    build:
+      context: ../..
+      dockerfile: packages/frontend-angular/Dockerfile
+    image: yacc-frontend:compose-local
+    restart: unless-stopped
+    networks:
+      - default
+      - proxy
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=treafik-proxy
+      - traefik.http.routers.yacc-ui.rule=Host(`${YACC_HOST:-localhost}`)
+      - traefik.http.routers.yacc-ui.entrypoints=websecure
+      - traefik.http.routers.yacc-ui.tls=true
+      - traefik.http.routers.yacc-ui.priority=1
+      - traefik.http.services.yacc-ui.loadbalancer.server.port=8080
+      - traefik.http.routers.yacc-ui.tls.certresolver=le
 
 networks:
   database:

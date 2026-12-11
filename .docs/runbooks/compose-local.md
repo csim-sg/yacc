@@ -10,14 +10,15 @@
 
 The app stack is `deploy/compose/docker-compose.yml`; the shared ingress is a separate Compose project at `deploy/compose/traefik/docker-compose.yml`. YACC joins the existing shared `treafik-proxy` network and opts into routing with Docker labels. If a shared Traefik is already running, do not start the bundled standalone gateway as it would contend for ports 80/443.
 
-The app Compose file runs the YACC backend and connects it to the shared `antpolis-database_database` Docker network. PostgreSQL is external to this Compose project: `antpolis-database-postgres-1:5432`, database `yacc_client` (created on the existing server; currently owned by `postgres`). The backend JDBC host/database are configurable through `YACC_DB_HOST` and `YACC_DB_NAME`; credentials still come from the SOPS env file.
+The app Compose file runs the YACC **backend** and **Angular frontend** and connects the backend to the shared `antpolis-database_database` Docker network. PostgreSQL is external to this Compose project: `antpolis-database-postgres-1:5432`, database `yacc_client` (created on the existing server; currently owned by `postgres`). The backend JDBC host/database are configurable through `YACC_DB_HOST` and `YACC_DB_NAME`; credentials still come from the SOPS env file.
 
 | Service | Image | Exposure |
 |---|---|---|
 | `backend` | built from `services/backend-java/Dockerfile` (Temurin 21 JRE, uid 1000) | no host ports; joined to `treafik-proxy` and shared database network |
+| `frontend` | built from `packages/frontend-angular/Dockerfile` (nginx unprivileged, port 8080) | no host ports; joined to `treafik-proxy` only |
 | `traefik` | `traefik:v3.3.6` (separate Compose project) | `127.0.0.1:80/443` |
 
-Traefik watches explicitly enabled Docker labels through a restricted socket proxy; it does not mount `docker.sock` directly. App routing includes `/api`, `/health/*`, `/oauth2`, `/.well-known`, `/ws`. WebSocket upgrade is passed through. Default local origin: `https://localhost`; for public staging, set `YACC_HOST`, `YACC_ORIGIN`, and `YACC_TLS_CERTRESOLVER=le` so the router requests a Let's Encrypt certificate.
+Traefik watches explicitly enabled Docker labels through a restricted socket proxy; it does not mount `docker.sock` directly. The **UI** is served on the same host (`yacc-ui` router, catch-all). The **API** router keeps higher priority and still owns `/api`, `/health/*`, `/oauth2`, `/.well-known`, `/ws`. WebSocket upgrade is passed through. Default local origin: `https://localhost` (`YACC_HOST=localhost`, `YACC_ORIGIN=https://localhost`); the backend issuer and WS allowlist are derived from `YACC_ORIGIN` in `deploy/compose/docker-compose.yml`. For public staging hostname tests on loopback, set `YACC_HOST`, `YACC_ORIGIN`, and `YACC_TLS_CERTRESOLVER=le` so the router requests a Let's Encrypt certificate.
 
 To route another app, attach it to the external network and set labels (use a unique router and service name):
 
@@ -104,8 +105,7 @@ docker network inspect treafik-proxy >/dev/null
 
 # NOTE: every compose invocation needs --env-file — the compose file
 # interpolates required secrets, so even read-only commands (`ps`, `logs`)
-# fail without it. Start (builds the backend image from the repo Dockerfile
-# — local iteration path):
+# fail without it. Start (builds backend + frontend images — local iteration path):
 docker compose -f deploy/compose/docker-compose.yml \
   --env-file deploy/compose/secrets/local.env up -d --build
 
@@ -122,10 +122,13 @@ docker compose -f deploy/compose/docker-compose.yml \
   --env-file deploy/compose/secrets/local.env ps
 docker compose -f deploy/compose/docker-compose.yml \
   --env-file deploy/compose/secrets/local.env logs -f backend   # JSON logs (production profile)
+docker compose -f deploy/compose/docker-compose.yml \
+  --env-file deploy/compose/secrets/local.env logs -f frontend
 
-# Health (curl -k is REQUIRED and acceptable only for the local self-signed cert)
+# Health + UI (curl -k is REQUIRED and acceptable only for the local self-signed cert)
 curl -k https://localhost/health/live
 curl -k https://localhost/health/ready   # application readiness — NOT a database/dependency proof
+curl -k -o /dev/null -w '%{http_code}\n' https://localhost/   # Angular SPA shell (expect 200)
 
 # Stop the YACC app containers (shared Postgres and gateway are not stopped).
 docker compose -f deploy/compose/docker-compose.yml --env-file deploy/compose/secrets/local.env down
