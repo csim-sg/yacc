@@ -230,6 +230,11 @@ yacc:
       # at rest, ADR-027) and never a property. The base URL override exists
       # for parity tooling/tests; production uses the Bot API origin.
       base-url: ${YACC_CONNECTOR_TELEGRAM_BASE_URL:https://api.telegram.org}
+      poll-timeout-seconds: ${YACC_CONNECTOR_TELEGRAM_POLL_TIMEOUT_SECONDS:30}
+      poll-idle-delay-ms: ${YACC_CONNECTOR_TELEGRAM_POLL_IDLE_DELAY_MS:1000}
+      poll-error-base-delay-ms: ${YACC_CONNECTOR_TELEGRAM_POLL_ERROR_BASE_DELAY_MS:1000}
+      poll-error-max-delay-ms: ${YACC_CONNECTOR_TELEGRAM_POLL_ERROR_MAX_DELAY_MS:60000}
+      polling-enabled: ${YACC_CONNECTOR_TELEGRAM_POLLING_ENABLED:true}
     irc:
       # MIG-061 IRC connector (SPEC FR-07): env-bound timing policy only —
       # server/port/nick/password/channels resolve DB-first (profile
